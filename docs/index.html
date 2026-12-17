@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="canonical" href="https://herald.tools/docs">
 <title>Herald API Reference</title>
 <meta name="description" content="Herald webhook relay API documentation — register, ingest, poll, acknowledge.">
 <meta name="theme-color" content="#0a0a14">
@@ -11,8 +12,8 @@
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0a0a14;--surface:#12121e;--border:#1e1e30;--text:#e0e0e8;--muted:#8888a0;--accent:#6ee7b7;--code-bg:#1a1a2e;--method-get:#60a5fa;--method-post:#34d399;--method-put:#fbbf24;--method-del:#f87171}
-body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);line-height:1.6}
+:root{--bg:#0a0a14;--surface:#12121e;--border:#1e1e30;--text:#e0e0e8;--muted:#b7bfd2;--accent:#5edff5;--code-bg:#1a1a2e;--method-get:#60a5fa;--method-post:#34d399;--method-put:#fbbf24;--method-del:#f87171}
+body{font-family:'Inter',system-ui,sans-serif;background:var(--bg);color:var(--text);line-height:1.6}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 .container{max-width:900px;margin:0 auto;padding:2rem 1.5rem}
@@ -41,6 +42,20 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 .nav a{margin-right:1.5rem;color:var(--muted);font-size:0.9rem}
 .nav a:hover{color:var(--accent)}
 .back{color:var(--muted);font-size:0.9rem;margin-bottom:1rem;display:block}
+body{overflow-wrap:anywhere}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.endpoint-header,.nav{flex-wrap:wrap;display:flex}
+.endpoint-header span{min-width:0}
+.nav a{display:inline-flex;align-items:center;min-height:44px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text)}
+h2{scroll-margin-top:1rem}
+@media(max-width:600px){
+  .container,.endpoint,pre{padding:1rem}
+  .endpoint-header{font-size:.85rem}
+  table{display:block;overflow-x:auto}
+  th,td{min-width:6rem;padding:.5rem}
+  td:last-child{min-width:12rem}
+}
 </style>
 </head>
 <body>
@@ -50,14 +65,44 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <h1>API Reference</h1>
 <p class="subtitle">Base URL: <code>https://proxy.herald.tools</code></p>
 
-<nav class="nav">
+<nav class="nav" aria-label="API sections">
+<a href="#example">Example</a>
 <a href="#registration">Registration</a>
 <a href="#ingest">Ingest</a>
 <a href="#polling">Polling</a>
 <a href="#ack">Acknowledge</a>
+<a href="#stream">WebSocket</a>
 <a href="#errors">Errors</a>
 <a href="#auth">Authentication</a>
 </nav>
+
+<h2 id="example">Receive and check a build event</h2>
+<p>Use a fresh, empty test queue and one consumer. Register <code>demo-agent</code> with bearer ingest authentication as shown below. Substitute your test server, the returned worker key and the matching sender secret. The example uses Bash, curl and jq. The <code>.invalid</code> host cannot receive requests.</p>
+<pre><code># Run in a subshell so errors stop only this example.
+(
+  set -eu
+  base=https://relay.example.invalid
+  key=example-worker-key
+  sender=example-sender-secret
+  queue="$base/endpoints/builds/messages"
+
+  event='{"event_id":"demo-001","status":"passed"}'
+  receipt=$(curl -fsS "$base/demo-agent/builds" \
+    -H "Authorization: Bearer $sender" \
+    -H 'Content-Type: application/json' -d "$event")
+  id=$(printf '%s' "$receipt" | jq -er '.message_id')
+
+  batch=$(curl -fsS -H "Authorization: Bearer $key" \
+    "$queue?limit=1")
+  printf '%s' "$batch" | jq -e --arg id "$id" \
+    '.data[0] | select(.message_id == $id) |
+     .body | @base64d | fromjson |
+     select(.event_id == "demo-001" and .status == "passed")'
+
+  curl -fsS -X POST -H "Authorization: Bearer $key" \
+    "$queue/$id/ack"
+)</code></pre>
+<p>The check prints the decoded event. Only a matching, successful build gets an ACK. An empty poll, a different message or a duplicate receipt without an ID stops the example. Change the event ID for a fresh test. In a real worker, finish the work before acknowledging it.</p>
 
 <!-- Registration -->
 <h2 id="registration">Registration</h2>
@@ -67,23 +112,22 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <span class="method method-post">POST</span>
 <span>/register</span>
 </div>
-<p>Create an account and get an API key. Idempotent — same customer_id returns existing key.</p>
-<p><span class="tag tag-optional">Optional auth</span> If <code>HERALD_REGISTER_SECRET</code> is set (self-hosted), requires <code>Authorization: Bearer {secret}</code>.</p>
+<p>Create an account and get an API key. An existing ID returns its original key. Supplying settings again can update the account. Restrict registration to trusted callers.</p>
+<p><span class="tag tag-optional">Optional auth</span> If <code>HERALD_REGISTER_SECRET</code> is set, requires <code>Authorization: Bearer {secret}</code>.</p>
 
 <h3>Request</h3>
 <pre>{
-  "customer_id": "my-agent",
-  "ingest_auth": {             // optional
-    "type": "bearer",          // or "hmac"
-    "secret": "webhook-secret" // bearer: shared secret
-    // hmac: "key" + "header"
+  "customer_id": "demo-agent",
+  "ingest_auth": {
+    "type": "bearer",
+    "secret": "example-sender-secret"
   }
 }</pre>
 
 <h3>Response <code>201 Created</code> (new) / <code>200 OK</code> (existing)</h3>
 <pre>{
   "object": "account",
-  "customer_id": "my-agent",
+  "customer_id": "demo-agent",
   "api_key": "hrl_sk_...",
   "created": 1775183297
 }</pre>
@@ -101,13 +145,13 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <h3>Configuration Options</h3>
 <table>
 <tr><th>Field</th><th>Default</th><th>Description</th></tr>
-<tr><td><code>encryption</code></td><td><code>"service"</code></td><td><code>"service"</code> (AES-256-GCM) or <code>"none"</code> (plaintext). Secure by default.</td></tr>
-<tr><td><code>retention_days</code></td><td>Tier default</td><td>Override retention (1–90). Capped by tier max (Free: 7d).</td></tr>
+<tr><td><code>encryption</code></td><td><code>"service"</code></td><td><code>"service"</code> (AES-256-GCM) or <code>"none"</code> (unencrypted body). The relay can read the body in either mode.</td></tr>
+<tr><td><code>retention_days</code></td><td>Tier default</td><td>Retention in days, capped at the tier maximum (7 days on Free).</td></tr>
 </table>
 <pre>{
-  "customer_id": "my-agent",
+  "customer_id": "demo-agent",
   "config": {
-    "encryption": "none",
+    "encryption": "service",
     "retention_days": 3
   }
 }</pre>
@@ -122,7 +166,7 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <span>/{customer_id}/{endpoint_name}</span>
 </div>
 <p>Receive a webhook. No authentication required unless <code>ingest_auth</code> is configured for this customer.</p>
-<p>Body: raw webhook payload (any content type). Headers are preserved.</p>
+<p>Body: raw webhook payload (any content type). The relay stores headers as a map. Poll responses include headers only on eligible tiers.</p>
 
 <h3>Response <code>200 OK</code></h3>
 <pre>{
@@ -135,7 +179,7 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <p><code>received_at</code> is Unix integer seconds. <code>received_at_ns</code> is a decimal string of nanoseconds (does not fit in 32-bit; many JSON libs cannot decode 64-bit integers natively).</p>
 
 <h3>Deduplication</h3>
-<p>If the same body was already received for this endpoint:</p>
+<p>A matching SHA-256 fingerprint for the same account and endpoint can produce this response without a new message ID. Check for it before polling. Handlers should tolerate redelivery.</p>
 <pre>{
   "object": "ingest_result",
   "fingerprint": "fp_d4e5f6...",
@@ -158,7 +202,7 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <table>
 <tr><th>Param</th><th>Default</th><th>Description</th></tr>
 <tr><td><code>limit</code></td><td>10</td><td>Max messages to return (1–100)</td></tr>
-<tr><td><code>visibility_timeout</code></td><td>300</td><td>Seconds before redelivery (30–43200)</td></tr>
+<tr><td><code>visibility_timeout</code></td><td>300</td><td>Visibility window in seconds (30–43200)</td></tr>
 </table>
 
 <h3>Response <code>200 OK</code></h3>
@@ -169,8 +213,7 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
       "object": "message",
       "message_id": "msg_a1b2c3...",
       "fingerprint": "fp_d4e5f6...",
-      "body": "base64-encoded-payload",
-      "headers": {"Content-Type": "application/json"},
+      "body": "eyJzdGF0dXMiOiJwYXNzZWQifQ==",
       "received_at": 1775183297,
       "deliver_count": 1,
       "encryption": "service"
@@ -179,7 +222,7 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
   "has_more": false,
   "queue_depth": 0
 }</pre>
-<p>Empty queue returns the same envelope with <code>data: []</code> and <code>has_more: false</code>. There is no <code>204</code> branch.</p>
+<p>Decode <code>body</code> from Base64. IDs in these response samples are abbreviated. Use the complete <code>message_id</code> from the poll for subsequent requests. An empty queue returns the same envelope with <code>data: []</code> and <code>has_more: false</code>. There is no <code>204</code> branch.</p>
 </div>
 
 <!-- Acknowledge -->
@@ -212,12 +255,9 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <span class="tag tag-auth">Auth required</span>
 </div>
 <p>Reject a message. Body selects the disposition (defaults to <code>requeue</code> if body omitted).</p>
-<pre>// Body
-{"disposition": "requeue"}   // or "dlq"
-
-// Response
-{"object": "nack_result", "message_id": "msg_...", "disposition": "requeue"}</pre>
-<p><code>disposition</code> is an open enum — future values may include <code>delay_requeue</code> or <code>discard</code>. Unknown values are rejected with <code>400</code>.</p>
+<pre>{"disposition": "requeue"}</pre>
+<p>Use <code>dlq</code> to request the dead letter queue. A requeue request can also end there once the retry limit is reached. Unknown dispositions return <code>400</code>.</p>
+<pre>{"object": "nack_result", "message_id": "msg_...", "disposition": "requeue"}</pre>
 </div>
 
 <div class="endpoint">
@@ -226,28 +266,28 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <span>/endpoints/{endpoint_name}/messages/{message_id}/heartbeat</span>
 <span class="tag tag-auth">Auth required</span>
 </div>
-<p>Extend visibility timeout. <code>?extend=600</code> (seconds, 30–43200).</p>
-<pre>{"object": "heartbeat_result", "message_id": "msg_...", "visibility_timeout_extended": true, "extended_by": 300}</pre>
+<p>Reset the remaining visibility window. <code>?extend=600</code> (seconds, 30–43200).</p>
+<pre>{"object": "heartbeat_result", "message_id": "msg_...", "visibility_timeout_extended": true, "extended_by": 600}</pre>
 </div>
 
 <!-- WebSocket -->
-<h2>WebSocket Streaming</h2>
+<h2 id="stream">WebSocket Streaming</h2>
 
 <div class="endpoint">
 <div class="endpoint-header">
 <span class="method method-get">GET</span>
 <span>/endpoints/{endpoint_name}/stream</span>
 </div>
-<p>Upgrade to WebSocket. First message must be auth: <code>{"type": "auth", "api_key": "hrl_sk_..."}</code></p>
+<p>Streaming requires a tier that allows WebSocket connections. Use service encryption for this transport. First message must be auth: <code>{"type": "auth", "api_key": "hrl_sk_..."}</code></p>
 <p>Server sends <code>{"type": "message", "message_id": "msg_...", ...}</code> as messages arrive. Client sends <code>{"type": "ack", "message_id": "msg_..."}</code> or <code>{"type": "nack", "message_id": "msg_...", "disposition": "requeue"}</code>.</p>
 </div>
 
 <!-- Errors -->
 <h2 id="errors">Error Responses</h2>
-<p>All errors share the shape:</p>
+<p>Example application error when the endpoint queue is full</p>
 <pre>{
   "error": {
-    "type": "rate_limit_exceeded",
+    "type": "resource_exhausted",
     "code": "queue_depth_exceeded",
     "message": "queue depth limit reached; ACK existing messages to make room"
   }
@@ -258,7 +298,7 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 <tr><td>401</td><td>authentication_error / unauthorized</td><td>Missing or invalid API key, or invalid ingest auth.</td></tr>
 <tr><td>404</td><td>invalid_request / not_found</td><td>Message not in flight (already acked, expired, or never existed).</td></tr>
 <tr><td>413</td><td>invalid_request / payload_too_large</td><td>Body exceeds tier limit (Free: 64KB, Standard: 1MB, Pro: 10MB).</td></tr>
-<tr><td>429</td><td>rate_limit_exceeded / rate_limit_exceeded</td><td>Daily/burst quota exceeded. <code>Retry-After</code> header included.</td></tr>
+<tr><td>429</td><td>rate_limit_exceeded / rate_limit_exceeded</td><td>Request limit exceeded. <code>Retry-After</code> header included.</td></tr>
 <tr><td>429</td><td>resource_exhausted / queue_depth_exceeded</td><td>Endpoint queue is full; ACK existing messages to make room. <code>Retry-After</code> header included.</td></tr>
 <tr><td>500</td><td>internal_error / internal_error</td><td>Unexpected server failure.</td></tr>
 </table>
@@ -278,11 +318,11 @@ th{color:var(--muted);font-weight:500;font-size:0.8rem;text-transform:uppercase;
 </table>
 <p>If no <code>ingest_auth</code> configured: ingest is open (default).</p>
 
-<h3>Register Auth (self-hosted only)</h3>
+<h3>Registration protection</h3>
 <p>Set <code>HERALD_REGISTER_SECRET</code> env var. If set, <code>POST /register</code> requires <code>Authorization: Bearer {secret}</code>.</p>
 
 <footer style="margin-top:3rem;padding-top:1.5rem;border-top:1px solid var(--border);color:var(--muted);font-size:0.85rem;text-align:center">
-<p>Herald v0.3.0 &middot; <a href="https://github.com/jmcentire/herald">GitHub</a> &middot; <a href="https://github.com/jmcentire/herald/blob/master/SPEC.md">Full Spec</a> &middot; MIT License</p>
+<p>Herald &middot; <a href="https://github.com/jmcentire/herald">GitHub</a> &middot; <a href="https://github.com/jmcentire/herald/blob/master/SPEC.md">Design specification</a> &middot; MIT License</p>
 </footer>
 
 </div>
